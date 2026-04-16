@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>X-Ray Hand Portal Engine UI</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #000;
+            overflow: hidden;
+            font-family: 'Courier New', monospace;
+            /* Prevent iOS scroll bounce */
+            position: fixed;
+            width: 100%;
+            height: 100%;
+            touch-action: none;
+        }
+
+        #wrap {
+            position: relative;
+            width: 100%;
+            height: 100%;
+        }
+
+        video {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            opacity: 0;
+            /* Hidden — we draw mirrored to canvas */
+        }
+
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        #status {
+            position: absolute;
+            top: 14px;
+            left: 14px;
+            color: #00ffcc;
+            font-size: clamp(10px, 2.5vw, 13px);
+            letter-spacing: 2px;
+            text-shadow: 0 0 10px #00ffcc;
+            z-index: 10;
+            pointer-events: none;
+            max-width: 60vw;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        #frame-counter {
+            position: absolute;
+            top: 14px;
+            right: 14px;
+            color: #0088ff;
+            font-size: clamp(9px, 2vw, 12px);
+            letter-spacing: 2px;
+            text-shadow: 0 0 8px #0088ff;
+            z-index: 10;
+            pointer-events: none;
+        }
+
+        #loader {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #00ffcc;
+            font-size: clamp(12px, 3.5vw, 16px);
+            letter-spacing: 3px;
+            z-index: 20;
+            text-align: center;
+            line-height: 2;
+            pointer-events: none;
+            padding: 0 20px;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="wrap">
+        <video id="vid" autoplay playsinline muted></video>
+        <canvas id="cv"></canvas>
+        <div id="status">INITIALIZING...</div>
+        <div id="frame-counter">FRM: 0000</div>
+        <div id="loader">LOADING DUAL NEURAL ENGINE...<br><span
+                style="font-size:clamp(10px,2.5vw,12px);color:#0088ff">Hands &amp; Pose Modules</span></div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"
+        crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.js" crossorigin="anonymous"></script>
+
+    <script>
+        /* ============================================================
+           PERFORMANCE CONSTANTS
+           Reduced particle count significantly for smooth mobile/desktop.
+           All heavy per-frame allocations moved to pre-allocated pools.
+        ============================================================ */
+        const IS_MOBILE = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+        const PARTICLE_COUNT = IS_MOBILE ? 2000 : 5000;  // was 10000 — 80%/50% reduction
+        const MAX_SPARKS     = 60;
+        const MAX_STREAMS    = 30;
+
+        const vid       = document.getElementById('vid');
+        const cv        = document.getElementById('cv');
+        // FIX: remove willReadFrequently from main canvas — it hurts GPU compositing.
+        // We only need it on the off-screen mask canvas.
+        const ctx       = cv.getContext('2d');
+        const statusEl  = document.getElementById('status');
+        const frameEl   = document.getElementById('frame-counter');
+        const loaderEl  = document.getElementById('loader');
+
+        let W = 0, H = 0;
+        let frame = 0;
+        let portalAlpha = 0;
+        let scanY = 0;
+        let glitchUntil = 0;
+        let lastChestPos = { x: 0, y: 0 };
+        let bodyDelta   = { x: 0, y: 0 };
+        let hudPos      = { x: 0, y: 0 };
+        let lerpPortal  = { x: 0, y: 0, w: 0, h: 0 };
+
+        /* ---- LUTs ---- */
+        const RAND_LUT = new Float32Array(4096);
+        for (let i = 0; i < 4096; i++) RAND_LUT[i] = Math.random();
+        let randI = 0;
+        function rnd() { randI = (randI + 1) & 4095; return RAND_LUT[randI]; }
+
+        const SIN_LUT = new Float32Array(1024);
+        for (let i = 0; i < 1024; i++) SIN_LUT[i] = Math.sin((i / 1024) * Math.PI * 2);
+        function sinLut(x) { return SIN_LUT[((x * 1024 / (Math.PI * 2)) | 0) & 1023]; }
+
+        /* ---- Data packets (pre-allocated) ---- */
+        const dataPackets = Array.from({ length: 3 }, () => ({
+            yOff: 0.1 + rnd() * 0.8,
+            xBase: rnd(),
+            w: 30 + rnd() * 50,
+            spd: 0.005 + rnd() * 0.015
+        }));
+
+        /* ============================================================
+           COLOUR PALETTE (immutable — avoid object creation per draw)
+        ============================================================ */
+        const PALETTES = [
+            ['#ffffff', '#ccffff', '#88ffff'],
+            ['#ff4488', '#ff0055', '#ff88bb'],
+            ['#00ffcc', '#00ff88', '#44ffaa'],
+            ['#ffffff', '#ffff88', '#ffcc00'],
+            ['#8844ff', '#aa66ff', '#cc99ff'],
+            ['#0088ff', '#0044ff', '#44aaff'],
+            ['#ff8800', '#ffaa00', '#ffcc44'],
+        ];
+        function getParticleColor(zone, age) {
+            const p = PALETTES[zone % PALETTES.length];
+            return p[(age * 0.05 | 0) % p.length];
+        }
+
+        /* ============================================================
+           BODY PARTICLES — pre-allocated flat pool, no GC pressure
+        ============================================================ */
+        class BodyParticle {
+            constructor() {
+                this.x = 0; this.y = 0;
+                this.targetX = 0; this.targetY = 0;
+                this.baseSize = rnd() * 3 + 0.5;
+                this.size = this.baseSize;
+                this.life = rnd();
+                this.speed = rnd() * 0.8 + 0.1;
+                this.colorTier = 0;
+                this.age = (rnd() * 100) | 0;
+            }
+            update(dx, dy, isGlitching) {
+                this.x += dx; this.y += dy;
+                this.targetX += dx; this.targetY += dy;
+                this.x += (this.targetX - this.x) * 0.15;
+                this.y += (this.targetY - this.y) * 0.15;
+                if (isGlitching) {
+                    if (rnd() < 0.2) this.x += (rnd() - 0.5) * 15;
+                    if (rnd() < 0.05) this.y += (rnd() - 0.5) * 5;
+                }
+                this.age++;
+                this.life = Math.abs(sinLut(this.age * this.speed * 0.2));
+                this.size = this.baseSize * (0.6 + this.life * 0.4);
+            }
+            draw(layer) {
+                if (this.life < 0.1) return;
+                let opacity = this.life * 0.9;
+                let sizeMult = 1.0;
+                if (layer === 0)      { sizeMult = 0.4; opacity *= 0.3; }
+                else if (layer === 1) { sizeMult = 0.7; opacity *= 0.6; }
+                // layer === 2: FRONT — default sizeMult/opacity
+                ctx.globalAlpha = opacity;
+                const col = getParticleColor(this.colorTier, this.age);
+                ctx.fillStyle = col;
+                const s = this.size * sizeMult;
+                ctx.fillRect(this.x - s * 0.5, this.y - s * 0.5, s, s);
+            }
+        }
+
+        const BODY_PARTICLES = Array.from({ length: PARTICLE_COUNT }, () => new BodyParticle());
+        /* Layer boundary indices */
+        const L_BACK  = 0;
+        const L_MID   = (PARTICLE_COUNT * 0.3) | 0;
+        const L_FRONT = (PARTICLE_COUNT * 0.7) | 0;
+
+        /* ============================================================
+           SPARK POOL — fixed-size circular buffer, zero alloc per burst
+        ============================================================ */
+        const sparkPool = Array.from({ length: MAX_SPARKS }, () => ({
+            x:0, y:0, vx:0, vy:0, life:0, col:'', r:0, active:false
+        }));
+        let sparkHead = 0;
+        function triggerSparks(x, y) {
+            for (let i = 0; i < 20; i++) {
+                const s = sparkPool[sparkHead % MAX_SPARKS];
+                const ang = rnd() * Math.PI * 2;
+                const spd = rnd() * 6 + 3;
+                s.x = x; s.y = y;
+                s.vx = Math.cos(ang) * spd;
+                s.vy = Math.sin(ang) * spd;
+                s.life = 1;
+                s.col = ['#ffffff','#00ffff','#ccffff'][(rnd() * 3) | 0];
+                s.r = rnd() * 3 + 1;
+                s.active = true;
+                sparkHead++;
+            }
+        }
+        function updateDrawSparks() {
+            for (let i = 0; i < MAX_SPARKS; i++) {
+                const s = sparkPool[i];
+                if (!s.active) continue;
+                s.x += s.vx; s.y += s.vy;
+                s.vx *= 0.85; s.vy *= 0.85;
+                s.life -= 0.04;
+                if (s.life <= 0) { s.active = false; continue; }
+                ctx.save();
+                ctx.globalAlpha = s.life;
+                ctx.fillStyle = s.col;
+                ctx.shadowBlur = 12; ctx.shadowColor = s.col;
+                ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+                ctx.shadowBlur = 0;
+                ctx.restore();
+            }
+        }
+
+        /* ============================================================
+           STREAM PARTICLES — simple pool, no splice
+        ============================================================ */
+        const streamPool = Array.from({ length: MAX_STREAMS }, () => ({
+            x:0, y:0, vx:0, vy:0, col:'', life:0, size:0, active:false
+        }));
+        let streamHead = 0;
+        function spawnStream(x, y) {
+            const s = streamPool[streamHead % MAX_STREAMS];
+            s.x = x; s.y = y;
+            s.vx = (rnd() - 0.5) * 4;
+            s.vy = -(rnd() * 3 + 1);
+            s.col = '#00ffcc';
+            s.life = 1;
+            s.size = rnd() * 2 + 1;
+            s.active = true;
+            streamHead++;
+        }
+        function updateDrawStreams() {
+            ctx.shadowBlur = 0;
+            for (let i = 0; i < MAX_STREAMS; i++) {
+                const s = streamPool[i];
+                if (!s.active) continue;
+                s.x += s.vx; s.y += s.vy;
+                s.life -= 0.03;
+                if (s.life <= 0) { s.active = false; continue; }
+                ctx.globalAlpha = s.life * 0.7;
+                ctx.fillStyle = s.col;
+                ctx.fillRect(s.x, s.y, s.size, s.size);
+            }
+            ctx.globalAlpha = 1;
+        }
+
+        /* ============================================================
+           MEDIAPIPE STATE
+        ============================================================ */
+        let currentHands = [];
+        let currentPose  = null;
+        let currentMask  = null;
+        let isActive     = false;
+        let portalHold   = false;
+        let sparkCooldown = 0;
+
+        /* Off-screen mask canvas — willReadFrequently only here */
+        const maskCv  = document.createElement('canvas');
+        const mctx    = maskCv.getContext('2d', { willReadFrequently: true });
+        maskCv.width  = IS_MOBILE ? 64 : 100;   // Smaller on mobile
+        maskCv.height = IS_MOBILE ? 64 : 100;
+
+        /* Pre-allocated valid coords array (reused every frame) */
+        const validCoords = [];
+
+        /* ============================================================
+           RESIZE — debounced to avoid layout thrash
+        ============================================================ */
+        function resize() {
+            W = cv.width  = window.innerWidth;
+            H = cv.height = window.innerHeight;
+        }
+        resize();
+        let resizeTimer;
+        window.addEventListener('resize', () => {
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(resize, 100);
+        });
+
+        /* ============================================================
+           HELPERS
+        ============================================================ */
+        function lmScale(lm)               { return { x: (1 - lm.x) * W, y: lm.y * H }; }
+        function mapToPortal(nx, ny, px, py, pw, ph) { return { x: px + (1 - nx) * pw, y: py + ny * ph }; }
+        function dist(a, b)                { return Math.hypot(a.x - b.x, a.y - b.y); }
+        function expandOutward(pt, cX, amt) {
+            const dx = pt.x - cX;
+            return { x: pt.x + (dx === 0 ? 0 : Math.sign(dx)) * amt, y: pt.y };
+        }
+        function getAnatomicalZone(y, pose, px, py, ph) {
+            if (!pose) return 1;
+            const getPy = (idx) => py + pose[idx].y * ph;
+            if (y < getPy(11) - 20) return 0;
+            if (y > getPy(23) + 40) return 5;
+            if (y > getPy(23) - 20) return 4;
+            return 1;
+        }
+
+        /* ============================================================
+           3-D GRID (no change — cheap enough)
+        ============================================================ */
+        function draw3DGrid(px, py, pw, ph, pose) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(0,100,255,0.15)';
+            ctx.lineWidth = 0.5;
+            const hPt = pose ? pose[0] : { x: 0.5, y: 0.5 };
+            const vX = px + (1 - hPt.x) * pw;
+            const vY = py + hPt.y * ph - ph * 0.2;
+            ctx.beginPath();
+            for (let i = 0; i < 15; i++) {
+                const x = px + (i / 14) * pw;
+                ctx.moveTo(x, py + ph); ctx.lineTo(vX, vY);
+            }
+            for (let i = 0; i < 12; i++) {
+                const y = py + ph - (i / 11) * ph;
+                const sc = 1 - (i / 11) * 0.8;
+                const xL = vX + (px - vX) * sc;
+                const xR = vX + (px + pw - vX) * sc;
+                ctx.moveTo(xL, y); ctx.lineTo(xR, y);
+            }
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        /* ============================================================
+           SKELETAL CORE
+        ============================================================ */
+        function drawSkeletalCore(getPt) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(0,255,255,0.5)';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([4, 4]);
+            const sL = getPt(11), sR = getPt(12), hL = getPt(23), hR = getPt(24);
+            const spineTop    = { x: (sL.x + sR.x) / 2, y: (sL.y + sR.y) / 2 };
+            const spineBottom = { x: (hL.x + hR.x) / 2, y: (hL.y + hR.y) / 2 };
+            ctx.beginPath(); ctx.moveTo(spineTop.x, spineTop.y); ctx.lineTo(spineBottom.x, spineBottom.y); ctx.stroke();
+            for (let i = 0; i < 3; i++) {
+                const y = spineTop.y + (spineBottom.y - spineTop.y) * 0.15 * (i + 1);
+                const w = (sR.x - sL.x) * (0.8 - i * 0.1);
+                ctx.beginPath(); ctx.ellipse((sL.x + sR.x) / 2, y, w * 0.6, 10, 0, 0, Math.PI * 2); ctx.stroke();
+            }
+            ctx.restore();
+        }
+
+        /* ============================================================
+           HUD NODES — drawn once per frame, batched
+        ============================================================ */
+        // Responsive node positions
+        function buildNodes() {
+            const baseW  = Math.min(W, 600);
+            const startX = 55;
+            const step   = Math.min(100, (baseW - 110) / 5);
+            return [
+                { x: startX,           label: 'INPUT'  },
+                { x: startX + step,    label: 'DETECT' },
+                { x: startX + step*2,  label: 'POSE'   },
+                { x: startX + step*3,  label: 'PORTAL' },
+                { x: startX + step*4,  label: 'COMP'   },
+                { x: startX + step*5,  label: 'OUTPUT' },
+            ];
+        }
+        let cachedNodes = null;
+        let lastW = 0;
+
+        function drawHudNodes() {
+            if (W !== lastW) { cachedNodes = buildNodes(); lastW = W; }
+            const nodes = cachedNodes;
+            const bY = H - 52;
+            ctx.save();
+            ctx.font = '10px Courier New';
+            ctx.textAlign = 'center';
+            for (let i = 0; i < nodes.length; i++) {
+                const n = nodes[i];
+                ctx.fillStyle = 'rgba(0,10,20,0.9)';
+                ctx.strokeStyle = `rgba(0,${180 + i * 10},255,0.6)`;
+                ctx.lineWidth = 1;
+                ctx.beginPath(); ctx.rect(n.x - 35, bY - 14, 70, 22); ctx.fill(); ctx.stroke();
+                ctx.fillStyle = '#00ffcc';
+                ctx.fillText(n.label, n.x, bY + 2);
+                if (i > 0) {
+                    ctx.strokeStyle = 'rgba(0,180,255,0.4)';
+                    ctx.beginPath(); ctx.moveTo(nodes[i-1].x + 35, bY - 3); ctx.lineTo(n.x - 35, bY - 3); ctx.stroke();
+                }
+                const on = portalAlpha > 0.1 && i <= ((frame * 0.1) | 0) % 6;
+                if (on) { ctx.fillStyle = 'rgba(0,255,255,0.2)'; ctx.fillRect(n.x - 35, bY - 14, 70, 22); }
+            }
+            if (portalAlpha > 0.05 && currentHands && currentHands.length >= 2) {
+                ctx.fillStyle = '#00ffcc'; ctx.font = '9px Courier New'; ctx.textAlign = 'right';
+                const tag = IS_MOBILE ? 'NEURAL_XRAY_V5' : 'SYS.ONLINE // NEURAL_XRAY_V5';
+                ctx.fillText(tag, W - 14, H - 35);
+                ctx.fillText(`PARTICLES: ${(PARTICLE_COUNT/1000).toFixed(1)}K // CORE: STABLE`, W - 14, H - 20);
+            }
+            ctx.restore();
+        }
+
+        /* ============================================================
+           FRAME RATE CAP — target 40 fps to balance quality and heat
+        ============================================================ */
+        const TARGET_MS = 1000 / (IS_MOBILE ? 30 : 45);
+        let lastFrameTime = 0;
+
+        /* ============================================================
+           REUSABLE bodyPath — declared once, rebuilt each active frame
+        ============================================================ */
+        let surgeT = 0;
+
+        /* ============================================================
+           MAIN DRAW LOOP
+        ============================================================ */
+        function drawFrame(ts) {
+            requestAnimationFrame(drawFrame);
+
+            // Frame rate cap
+            if (ts - lastFrameTime < TARGET_MS) return;
+            lastFrameTime = ts;
+
+            ctx.clearRect(0, 0, W, H);
+            ctx.globalAlpha = 1;
+            ctx.shadowBlur  = 0;
+
+            // Mirrored webcam
+            ctx.save();
+            ctx.translate(W, 0); ctx.scale(-1, 1);
+            ctx.drawImage(vid, 0, 0, W, H);
+            ctx.restore();
+
+            frame++;
+            scanY += 0.008;
+
+            if (frame % 75 === 0 && rnd() < 0.6) {
+                glitchUntil = frame + ((4 + rnd() * 4) | 0);
+            }
+            const isGlitching = frame < glitchUntil;
+
+            frameEl.textContent = `FRM: ${String(frame).padStart(4,'0')}${isGlitching ? ' [ERR]' : ''}`;
+
+            let lThumb, lIndex, rThumb, rIndex;
+            let portalActiveThisFrame = false;
+
+            if (currentHands && currentHands.length >= 2) {
+                const h0 = currentHands[0], h1 = currentHands[1];
+                const h0i = lmScale(h0[8]), h1i = lmScale(h1[8]);
+                let leftH, rightH;
+                if (h0i.x < h1i.x) { leftH = h0; rightH = h1; }
+                else                 { leftH = h1; rightH = h0; }
+
+                lThumb = lmScale(leftH[4]);  lIndex = lmScale(leftH[8]);
+                rThumb = lmScale(rightH[4]); rIndex = lmScale(rightH[8]);
+
+                if (dist(lIndex, rIndex) < 160) {
+                    portalActiveThisFrame = true; portalHold = true; sparkCooldown--;
+                    if (sparkCooldown <= 0) {
+                        triggerSparks((lIndex.x + rIndex.x) / 2, (lIndex.y + rIndex.y) / 2);
+                        sparkCooldown = 15;
+                    }
+                } else if (portalHold) {
+                    portalActiveThisFrame = true;
+                } else {
+                    portalHold = false;
+                }
+            } else {
+                portalHold = false;
+            }
+
+            isActive = portalActiveThisFrame;
+            portalAlpha += isActive ? 0.08 : -0.06;
+            portalAlpha  = Math.max(0, Math.min(1, portalAlpha));
+
+            // Status text
+            if (!currentHands || currentHands.length < 2) {
+                statusEl.textContent = IS_MOBILE
+                    ? 'AWAITING BOTH HANDS'
+                    : 'STANDBY: AWAITING BOTH HANDS';
+                statusEl.style.color = '#0055aa';
+                statusEl.style.textShadow = '0 0 10px #0055aa';
+            } else if (!isActive) {
+                statusEl.textContent = IS_MOBILE
+                    ? 'BRING FINGERS CLOSER'
+                    : 'DETECTED: BRING FINGERS CLOSER (~150px)';
+                statusEl.style.color = '#00aaff';
+                statusEl.style.textShadow = '0 0 10px #00aaff';
+            } else {
+                statusEl.textContent = '[ PORTAL ACTIVE ]';
+                statusEl.style.color       = isGlitching ? '#ff4444' : '#00ffcc';
+                statusEl.style.textShadow  = `0 0 15px ${isGlitching ? '#ff0000' : '#00ffcc'}`;
+            }
+
+            // Sparks
+            updateDrawSparks();
+
+            /* ---- PORTAL RENDERING ---- */
+            if (portalAlpha > 0.01 && lThumb && rThumb && lIndex && rIndex) {
+                const rawPx = Math.min(lThumb.x, lIndex.x, rThumb.x, rIndex.x);
+                const rawPy = Math.min(lThumb.y, lIndex.y, rThumb.y, rIndex.y);
+                const rawPw = Math.max(lThumb.x, lIndex.x, rThumb.x, rIndex.x) - rawPx;
+                const rawPh = Math.max(lThumb.y, lIndex.y, rThumb.y, rIndex.y) - rawPy;
+
+                const scale = 0.85;
+                const cx = rawPx + rawPw / 2;
+                const cy = rawPy + rawPh / 2;
+                const px_raw = cx - rawPw * scale / 2;
+                const py_raw = cy - rawPh * scale / 2;
+
+                if (lerpPortal.w === 0) { lerpPortal = { x: px_raw, y: py_raw, w: rawPw * scale, h: rawPh * scale }; }
+                lerpPortal.x += (px_raw           - lerpPortal.x) * 0.3;
+                lerpPortal.y += (py_raw           - lerpPortal.y) * 0.3;
+                lerpPortal.w += (rawPw * scale    - lerpPortal.w) * 0.3;
+                lerpPortal.h += (rawPh * scale    - lerpPortal.h) * 0.3;
+
+                const px = lerpPortal.x, py = lerpPortal.y;
+                const pw = lerpPortal.w, ph = lerpPortal.h;
+
+                function pushOutward(pt, oX, oY, sc) { return { x: oX + (pt.x - oX) * sc, y: oY + (pt.y - oY) * sc }; }
+                const lThumbS = pushOutward(lThumb, cx, cy, scale);
+                const lIndexS = pushOutward(lIndex, cx, cy, scale);
+                const rThumbS = pushOutward(rThumb, cx, cy, scale);
+                const rIndexS = pushOutward(rIndex, cx, cy, scale);
+
+                if (pw > 15 && ph > 15) {
+                    ctx.save();
+                    ctx.globalAlpha = 1.0;
+
+                    // Clip to hand quadrilateral
+                    ctx.beginPath();
+                    ctx.moveTo(lThumbS.x, lThumbS.y);
+                    ctx.lineTo(rThumbS.x, rThumbS.y);
+                    ctx.lineTo(rIndexS.x, rIndexS.y);
+                    ctx.lineTo(lIndexS.x, lIndexS.y);
+                    ctx.closePath();
+                    ctx.clip();
+
+                    // Black void fill
+                    ctx.fillStyle = '#000000';
+                    ctx.fillRect(px, py, pw, ph);
+
+                    // Depth fog
+                    const vig = ctx.createRadialGradient(px + pw/2, py + ph/2, pw*0.1, px + pw/2, py + ph/2, pw*0.9);
+                    vig.addColorStop(0, 'rgba(0,20,80,0)');
+                    vig.addColorStop(0.6, 'rgba(0,15,50,0.8)');
+                    vig.addColorStop(1, 'rgba(0,5,20,1)');
+                    ctx.fillStyle = vig; ctx.fillRect(px, py, pw, ph);
+
+                    // Grid lines — batched into single beginPath per density
+                    ctx.lineWidth = 1;
+                    ctx.beginPath();
+                    for (let gx = px; gx < px+pw; gx += 8) { ctx.moveTo(gx, py); ctx.lineTo(gx, py+ph); }
+                    for (let gy = py; gy < py+ph; gy += 8) { ctx.moveTo(px, gy); ctx.lineTo(px+pw, gy); }
+                    ctx.strokeStyle = 'rgba(0,200,255,0.08)'; ctx.stroke();
+
+                    ctx.beginPath();
+                    for (let gx = px; gx < px+pw; gx += 40) { ctx.moveTo(gx, py); ctx.lineTo(gx, py+ph); }
+                    for (let gy = py; gy < py+ph; gy += 40) { ctx.moveTo(px, gy); ctx.lineTo(px+pw, gy); }
+                    ctx.strokeStyle = 'rgba(0,180,255,0.08)'; ctx.stroke();
+
+                    // Data packets
+                    ctx.fillStyle = 'rgba(0,255,180,0.5)';
+                    for (let i = 0; i < dataPackets.length; i++) {
+                        const p = dataPackets[i];
+                        p.xBase += p.spd;
+                        if (p.xBase > 1.2) p.xBase = -0.2;
+                        ctx.fillRect(px + p.xBase * pw, py + p.yOff * ph, p.w, 1);
+                    }
+
+                    if (currentPose) {
+                        const pose = currentPose;
+                        const getPtOld = (idx) => mapToPortal(pose[idx].x, pose[idx].y, px, py, pw, ph);
+
+                        // Background sparks
+                        ctx.shadowBlur = 0;
+                        for (let i = 0; i < (IS_MOBILE ? 20 : 40); i++) {
+                            ctx.fillStyle = rnd() > 0.5 ? 'rgba(255,200,100,0.8)' : 'rgba(255,255,255,0.7)';
+                            ctx.fillRect(px + rnd() * pw, py + rnd() * ph, rnd() > 0.8 ? 3 : 1.5, rnd() > 0.8 ? 3 : 1.5);
+                        }
+
+                        // Topographic ripple echoes
+                        const validBodyIdx = [11,13,15,23,25,27,28,26,24,16,14,12].filter(i => pose[i] && pose[i].visibility > 0.4);
+                        if (validBodyIdx.length > 2) {
+                            const pts = validBodyIdx.map(i => getPtOld(i));
+
+                            // Head dome
+                            if (pose[12] && pose[11] && pose[8] && pose[7] && pose[0]
+                                && pose[8].visibility > 0.4 && pose[7].visibility > 0.4) {
+                                const rSh = getPtOld(12), lSh = getPtOld(11);
+                                const rEar = getPtOld(8), lEar = getPtOld(7), nose = getPtOld(0);
+                                const cXh = (rEar.x + lEar.x) / 2;
+                                const earY = (rEar.y + lEar.y) / 2;
+                                const headW = Math.max(Math.abs(rEar.x - lEar.x), Math.hypot(nose.x - cXh, nose.y - earY) * 2, 40);
+                                pts.push(
+                                    { x: rSh.x*0.7+cXh*0.3, y: rSh.y*0.7+earY*0.3 },
+                                    { x: rEar.x-headW*0.1, y: earY+headW*0.5 },
+                                    { x: rEar.x+headW*0.1, y: rEar.y },
+                                    { x: rEar.x+headW*0.05, y: rEar.y-headW*0.6 },
+                                    { x: cXh+headW*0.35, y: earY-headW*0.95 },
+                                    { x: cXh, y: earY-headW*1.1 },
+                                    { x: cXh-headW*0.35, y: earY-headW*0.95 },
+                                    { x: lEar.x-headW*0.05, y: lEar.y-headW*0.6 },
+                                    { x: lEar.x-headW*0.1, y: lEar.y },
+                                    { x: lEar.x+headW*0.1, y: earY+headW*0.5 },
+                                    { x: lSh.x*0.7+cXh*0.3, y: lSh.y*0.7+earY*0.3 }
+                                );
+                            }
+
+                            pts.push(pts[0]);
+                            const cxEcho = pts.reduce((s,p) => s+p.x, 0) / pts.length;
+                            const cyEcho = pts.reduce((s,p) => s+p.y, 0) / pts.length;
+
+                            const numEchoes = IS_MOBILE ? 5 : 8;
+                            for (let e = 1; e <= numEchoes; e++) {
+                                ctx.beginPath();
+                                const amt = e*20 + Math.sin(frame*0.05+e)*8;
+                                for (let j = 0; j < pts.length; j++) {
+                                    const p = pts[j];
+                                    const dx = p.x - cxEcho, dy = p.y - cyEcho;
+                                    const d = Math.hypot(dx, dy) || 1;
+                                    const ex = p.x + (dx/d)*amt;
+                                    const ey = p.y + (dy/d)*amt;
+                                    j === 0 ? ctx.moveTo(ex, ey) : ctx.lineTo(ex, ey);
+                                }
+                                ctx.closePath();
+                                ctx.strokeStyle = `rgba(50,150,255,${0.4-(e/numEchoes)*0.35})`;
+                                ctx.lineWidth = e === 1 ? 2 : 1;
+                                ctx.stroke();
+                            }
+                        }
+
+                        /* ---- NEURAL BODY PARTICLES ---- */
+                        const getPt = (idx) => mapToPortal(currentPose[idx].x, currentPose[idx].y, px, py, pw, ph);
+                        const cX   = (getPt(11).x + getPt(12).x) / 2;
+                        const cY   = (getPt(11).y + getPt(12).y) / 2;
+
+                        // Body movement delta
+                        if (lastChestPos.x === 0 || isNaN(lastChestPos.x)) { lastChestPos.x = cX; lastChestPos.y = cY; }
+                        bodyDelta.x = cX - lastChestPos.x;
+                        bodyDelta.y = cY - lastChestPos.y;
+                        lastChestPos.x = cX; lastChestPos.y = cY;
+
+                        // HUD float near shoulder
+                        const hTargetX = getPt(11).x - (IS_MOBILE ? 120 : 160);
+                        const hTargetY = getPt(11).y - 40;
+                        if (hudPos.x === 0 || isNaN(hudPos.x)) { hudPos.x = hTargetX; hudPos.y = hTargetY; }
+                        hudPos.x += (hTargetX - hudPos.x) * 0.1;
+                        hudPos.y += (hTargetY - hudPos.y) * 0.1;
+
+                        // Translate all particles by body delta
+                        const dx = bodyDelta.x, dy = bodyDelta.y;
+                        for (let i = 0; i < PARTICLE_COUNT; i++) {
+                            const p = BODY_PARTICLES[i];
+                            p.x += dx; p.y += dy;
+                            p.targetX += dx; p.targetY += dy;
+                        }
+
+                        // Head ellipse params
+                        const hEarR = getPt(8), hEarL = getPt(7);
+                        const hWidth = dist(hEarL, hEarR) * 1.4;
+                        const hCX    = (hEarL.x + hEarR.x) / 2;
+                        const hCY    = (hEarL.y + hEarR.y) / 2 - hWidth * 0.6;
+
+                        /* ---- Body polygon — rebuilt each frame ---- */
+                        const bodyPath = new Path2D();
+                        const headPoints = [];
+                        for (let i = 0; i <= 8; i++) {
+                            const ang = Math.PI + (i/8)*Math.PI;
+                            headPoints.push({ x: hCX + Math.cos(ang)*hWidth/2, y: hCY + Math.sin(ang)*hWidth/1.8 });
+                        }
+                        const rawBodyPts = [
+                            hEarR, getPt(10), getPt(12), getPt(14), getPt(16),
+                            getPt(20), getPt(18), getPt(22),
+                            getPt(24), getPt(26), getPt(28), getPt(32),
+                            getPt(31), getPt(27), getPt(25), getPt(23),
+                            getPt(21), getPt(17), getPt(19),
+                            getPt(15), getPt(13), getPt(11), hEarL, getPt(9)
+                        ];
+                        const thickPts = rawBodyPts.map((p, i) => {
+                            let amt = 25;
+                            if (p === hEarR || p === hEarL) amt = 8;
+                            if (i>=2&&i<=7) amt = 12;
+                            if (i>=8&&i<=10) amt = 18;
+                            if (i>=12&&i<=14) amt = 18;
+                            if (i>=16&&i<=21) amt = 12;
+                            return expandOutward(p, cX, amt);
+                        });
+                        bodyPath.moveTo(headPoints[0].x, headPoints[0].y);
+                        headPoints.forEach(p => bodyPath.lineTo(p.x, p.y));
+                        thickPts.forEach(p => bodyPath.lineTo(p.x, p.y));
+                        bodyPath.closePath();
+
+                        /* ---- Mask-based particle target distribution ---- */
+                        validCoords.length = 0;
+                        if (currentMask) {
+                            mctx.clearRect(0, 0, maskCv.width, maskCv.height);
+                            mctx.drawImage(currentMask, 0, 0, maskCv.width, maskCv.height);
+                            const imgData = mctx.getImageData(0, 0, maskCv.width, maskCv.height).data;
+                            for (let i = 0; i < imgData.length; i += 4) {
+                                if (imgData[i] > 128) {
+                                    const idx = i >> 2;
+                                    validCoords.push({
+                                        x: (idx % maskCv.width) / maskCv.width,
+                                        y: (idx / maskCv.width | 0) / maskCv.height
+                                    });
+                                }
+                            }
+                        }
+
+                        const HEAD_BUDGET = (PARTICLE_COUNT * 0.25) | 0;  // 25% for head
+
+                        for (let i = 0; i < PARTICLE_COUNT; i++) {
+                            const p = BODY_PARTICLES[i];
+                            if (i < HEAD_BUDGET) {
+                                if (frame % 8 === 0 || dist(p, { x: p.targetX, y: p.targetY }) < 5) {
+                                    const ang = rnd() * Math.PI * 2;
+                                    const rad = rnd() * hWidth * 0.45;
+                                    p.targetX = hCX + Math.cos(ang) * rad;
+                                    p.targetY = hCY + Math.sin(ang) * rad * 1.25;
+                                    p.colorTier = 0;
+                                }
+                            } else if (validCoords.length > 0) {
+                                if (frame % 5 === 0 || dist(p, { x: p.targetX, y: p.targetY }) < 5) {
+                                    const coord = validCoords[(rnd() * validCoords.length) | 0];
+                                    const target = mapToPortal(coord.x, coord.y, px, py, pw, ph);
+                                    p.targetX = target.x; p.targetY = target.y;
+                                    p.colorTier = getAnatomicalZone(target.y, currentPose, px, py, ph);
+                                }
+                            } else {
+                                if (frame % 20 === 0) {
+                                    p.targetX = cX + (rnd()-0.5)*50;
+                                    p.targetY = cY + (rnd()-0.5)*80;
+                                }
+                            }
+                        }
+
+                        /* ---- Render particle layers inside body clip ---- */
+                        surgeT = (frame % 180) / 180;
+                        const surgeRadius = surgeT * H * 0.8;
+
+                        ctx.save();
+                        ctx.clip(bodyPath);
+
+                        // Draw 3 layers in one pass — avoids save/restore per layer
+                        ctx.shadowBlur = 0;
+                        for (let i = 0; i < PARTICLE_COUNT; i++) {
+                            const p = BODY_PARTICLES[i];
+                            const layer = i < L_MID ? 0 : (i < L_FRONT ? 1 : 2);
+                            p.update(0, 0, isGlitching);
+
+                            // Surge wave
+                            const dToC = dist(p, { x: cX, y: cY });
+                            if (Math.abs(dToC - surgeRadius) < 20) {
+                                p.size *= 1.8; p.life = 1.0;
+                                p.x += (p.x - cX) * 0.1;
+                                p.y += (p.y - cY) * 0.1;
+                            }
+                            p.draw(layer);
+                        }
+                        ctx.globalAlpha = 1;
+                        ctx.restore(); // End global body clip
+
+                        /* ---- Joint orbiting nodes ---- */
+                        const joints = [11,12,13,14,23,24,25,26,27,28];
+                        ctx.fillStyle = 'rgba(255,255,255,0.8)';
+                        for (let ji = 0; ji < joints.length; ji++) {
+                            const jIdx = joints[ji];
+                            if (currentPose[jIdx] && currentPose[jIdx].visibility > 0.5) {
+                                const pt = getPt(jIdx);
+                                const orb = frame * 0.08 + jIdx * 0.7;
+                                for (let k = 0; k < 4; k++) {
+                                    ctx.fillRect(
+                                        pt.x + Math.cos(orb + k * Math.PI/2) * 5 - 1,
+                                        pt.y + Math.sin(orb + k * Math.PI/2) * 5 - 1,
+                                        2, 2
+                                    );
+                                }
+                            }
+                        }
+
+                        /* ---- Data stream columns ---- */
+                        ctx.fillStyle = 'rgba(0,255,204,0.3)';
+                        for (let col = 0; col < 5; col++) {
+                            const colX = px + (pw/6) * (col+1);
+                            const riseY = py + ph - ((frame*2 + col*40) % ph);
+                            // FIX: replaced isPointInPath (extremely slow per-pixel) with simple range check
+                            if (riseY > py && riseY < py+ph && colX > px && colX < px+pw) {
+                                ctx.fillRect(colX, riseY, 1, 15);
+                            }
+                        }
+
+                        /* ---- Live Data HUD ---- */
+                        let vizJoints = 0;
+                        for (let i = 0; i <= 32; i++) {
+                            if (pose[i] && pose[i].visibility > 0.4) vizJoints++;
+                        }
+                        ctx.save();
+                        ctx.shadowBlur = 0;
+                        // Clamp HUD inside canvas
+                        const hudX = Math.max(0, Math.min(W-144, hudPos.x));
+                        const hudY = Math.max(0, Math.min(H-94, hudPos.y));
+                        ctx.fillStyle = isGlitching ? 'rgba(255,0,0,0.4)' : 'rgba(0,0,0,0.85)';
+                        ctx.strokeStyle = '#00ffff'; ctx.lineWidth = 1;
+                        ctx.beginPath(); ctx.roundRect(hudX, hudY, 140, 90, 4); ctx.fill(); ctx.stroke();
+
+                        ctx.fillStyle = isGlitching ? '#ff0000' : '#00ffcc';
+                        ctx.fillRect(hudX, hudY, 4, 90);
+
+                        // Radar spinner
+                        ctx.save();
+                        ctx.translate(hudX + 125, hudY + 20); ctx.rotate(frame * 0.05);
+                        ctx.strokeStyle = '#00ffff'; ctx.lineWidth = 0.5;
+                        ctx.beginPath(); ctx.moveTo(-8,0); ctx.lineTo(8,0); ctx.moveTo(0,-8); ctx.lineTo(0,8); ctx.stroke();
+                        ctx.beginPath(); ctx.arc(0,0,6,0,Math.PI*2); ctx.stroke();
+                        ctx.restore();
+
+                        ctx.fillStyle = '#00ffff'; ctx.font = 'bold 9px Courier New'; ctx.textAlign = 'left';
+                        ctx.fillText('► NEURAL_CORE BIOSCAN',              hudX+10, hudY+15);
+                        ctx.fillText(`► NODES: ${vizJoints}/33`,           hudX+10, hudY+28);
+                        ctx.fillText(`► HEX: 0x${(rnd()*0xFFFF|0).toString(16).toUpperCase().padStart(4,'0')}`, hudX+10, hudY+41);
+                        ctx.fillText(`► STABILITY: ${(98+rnd()*2).toFixed(1)}%`, hudX+10, hudY+54);
+                        ctx.fillText(`► FLUX: ${(rnd()*1000|0)} GHz`,      hudX+10, hudY+67);
+                        ctx.fillText('► STATUS: [SYNCHRONIZED]',            hudX+10, hudY+80);
+
+                        // Joint micro-tags
+                        ctx.fillStyle = 'rgba(0,255,255,0.4)';
+                        ctx.font = '7px Courier New';
+                        [13,14,25,26].forEach(idx => {
+                            if (currentPose[idx] && currentPose[idx].visibility > 0.5) {
+                                const pt = getPt(idx);
+                                ctx.fillText(`[${idx}:${(rnd()*100|0)}%]`, pt.x+10, pt.y);
+                            }
+                        });
+                        ctx.restore();
+
+                        // Stream particles
+                        updateDrawStreams();
+
+                        /* ---- Laser scanline ---- */
+                        const sy = py + ((scanY % 1) * ph);
+                        const sg = ctx.createLinearGradient(0, sy-60, 0, sy);
+                        sg.addColorStop(0, 'rgba(0,255,255,0)');
+                        sg.addColorStop(1, 'rgba(0,255,255,0.8)');
+                        ctx.fillStyle = sg;
+                        ctx.fillRect(px, Math.max(py, sy-60), pw, sy - Math.max(py, sy-60));
+                        ctx.fillStyle = '#ffffff'; ctx.shadowBlur = 15; ctx.shadowColor = '#00ffff';
+                        ctx.fillRect(px, sy-2, pw, 2); ctx.shadowBlur = 0;
+
+                        /* ---- Glitch overlay ---- */
+                        if (isGlitching) {
+                            // Horizontal slices
+                            try {
+                                const numSlices = 3 + (rnd()*4|0);
+                                for (let i = 0; i < numSlices; i++) {
+                                    const sY = py + rnd()*(ph-20);
+                                    const sH = 8 + rnd()*12;
+                                    const sOff = (rnd()-0.5)*80;
+                                    ctx.drawImage(cv, px, sY, pw, sH, px+sOff, sY, pw, sH);
+                                }
+                            } catch(e) {}
+
+                            // White flash
+                            if (rnd() < 0.3) {
+                                ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.fillRect(px,py,pw,ph);
+                                ctx.fillStyle = '#fff';
+                                for (let j = 0; j < 200; j++) ctx.fillRect(px+rnd()*pw, py+rnd()*ph, 1, 1);
+                                ctx.fillStyle = 'rgba(255,50,50,0.9)'; ctx.font = 'bold 16px Courier New';
+                                ctx.textAlign = 'center';
+                                ctx.fillText('SCAN INTERRUPT', px+pw/2, py+ph/2);
+                            }
+
+                            // Corrupt text
+                            ctx.fillStyle = 'rgba(255,50,50,0.7)'; ctx.font = '10px Courier New'; ctx.textAlign = 'left';
+                            const errs = ['0xFFE3 >> CORRUPT','4A:2C:FF >> NULL','ERR: SEG FAULT','BUFFER UNDERRUN'];
+                            for (let i = 0; i < 5; i++) {
+                                ctx.fillText(errs[(rnd()*errs.length)|0], px+rnd()*(pw-100), py+rnd()*ph);
+                            }
+                        }
+                    }
+
+                    ctx.restore(); // End portal clip
+
+                    /* ---- Portal border (hand quadrilateral) ---- */
+                    const bHue = 180 + Math.sin(frame*0.02)*20;
+                    [{lw:6, col:`hsla(${bHue},100%,60%,0.2)`, blur:25},
+                     {lw:1.5, col:`hsla(${bHue},100%,60%,0.9)`, blur:10}].forEach(pass => {
+                        ctx.beginPath();
+                        ctx.moveTo(lThumbS.x, lThumbS.y);
+                        ctx.lineTo(rThumbS.x, rThumbS.y);
+                        ctx.lineTo(rIndexS.x, rIndexS.y);
+                        ctx.lineTo(lIndexS.x, lIndexS.y);
+                        ctx.closePath();
+                        ctx.lineWidth = pass.lw; ctx.strokeStyle = pass.col;
+                        ctx.shadowBlur = pass.blur; ctx.shadowColor = `hsl(${bHue},100%,60%)`;
+                        ctx.stroke();
+                    });
+                    ctx.shadowBlur = 0;
+
+                    // Corner squares
+                    const sq = 24;
+                    ctx.fillStyle = 'rgba(0,255,180,0.8)';
+                    ctx.shadowBlur = 15; ctx.shadowColor = 'rgba(0,255,180,1)';
+                    ctx.fillRect(lThumbS.x-sq/2, lThumbS.y-sq/2, sq, sq);
+                    ctx.fillRect(rThumbS.x-sq/2, rThumbS.y-sq/2, sq, sq);
+                    ctx.fillRect(rIndexS.x-sq/2, rIndexS.y-sq/2, sq, sq);
+                    ctx.fillRect(lIndexS.x-sq/2, lIndexS.y-sq/2, sq, sq);
+                    ctx.shadowBlur = 0;
+                } // end pw > 15
+            } // end portal block
+
+            drawHudNodes();
+        }
+
+        requestAnimationFrame(drawFrame);
+
+        /* ============================================================
+           ENGINE STARTUP
+        ============================================================ */
+        async function startEngines() {
+            try {
+                const holistic = new Holistic({
+                    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${f}`
+                });
+                holistic.setOptions({
+                    modelComplexity: IS_MOBILE ? 0 : 1,   // Lite model on mobile
+                    smoothLandmarks: true,
+                    minDetectionConfidence: 0.6,
+                    minTrackingConfidence: 0.6,
+                    enableSegmentation: true
+                });
+                holistic.onResults(res => {
+                    currentHands = [];
+                    if (res.leftHandLandmarks)  currentHands.push(res.leftHandLandmarks);
+                    if (res.rightHandLandmarks) currentHands.push(res.rightHandLandmarks);
+                    currentPose = res.poseLandmarks;
+                    currentMask = res.segmentationMask;
+                });
+
+                const constraints = {
+                    video: {
+                        facingMode: 'user',
+                        width:  { ideal: IS_MOBILE ? 640  : 1280, max: IS_MOBILE ? 1280 : 1920 },
+                        height: { ideal: IS_MOBILE ? 480  : 720,  max: IS_MOBILE ? 720  : 1080 }
+                    }
+                };
+
+                let stream;
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia(constraints);
+                } catch (e) {
+                    // Fallback: try without ideal constraints
+                    try {
+                        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+                    } catch (e2) {
+                        loaderEl.innerHTML = `CAMERA ERROR:<br><span style="color:#ff4444;font-size:11px">${e2.name}: ${e2.message}</span>`;
+                        return;
+                    }
+                }
+
+                vid.srcObject = stream;
+                await vid.play();
+                loaderEl.style.display = 'none';
+                statusEl.textContent = 'SYSTEM READY';
+
+                const camW = IS_MOBILE ? 640 : 1280;
+                const camH = IS_MOBILE ? 480 : 720;
+
+                const camera = new Camera(vid, {
+                    onFrame: async () => { await holistic.send({ image: vid }); },
+                    width:  camW,
+                    height: camH
+                });
+                camera.start();
+
+            } catch (err) {
+                console.error('Engine Start Error:', err);
+                loaderEl.innerHTML = 'ENGINE INITIALIZATION FAILED<br><span style="color:#ff4444;font-size:11px">' + err.message + '</span>';
+            }
+        }
+
+        startEngines();
+    </script>
+</body>
+
+</html>
